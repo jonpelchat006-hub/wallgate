@@ -1,0 +1,11 @@
+[project]
+name = "wallgate"
+version = "0.1.0"
+description = "Dependency-free toolkit for making automated abuse expensive: proof-of-work gates, adaptive pricing, leak budgets, a transfer ratchet, and behavioral detection."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools]
+packages = ["wallgate"]
