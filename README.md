@@ -3,7 +3,7 @@
 A small, dependency-free toolkit for making automated abuse expensive: proof-of-work
 gates, adaptive pricing, memory-hard layers, information-leak budgets, a transfer
 ratchet, behavioral anomaly detection, and a shortcut auditor. Python 3.10+, standard
-library only. 35 tests, no third-party packages.
+library only. 45 tests, no third-party packages.
 
 It is aimed at the kind of pressure a service gets from bots and automated agents:
 scraping, credential stuffing, oracle-style probing of secrets, and smash-and-grab
@@ -14,9 +14,11 @@ data pulls.
 No install. Clone or copy the folder and run it with Python 3.10 or newer.
 
 ```
-python3 -m unittest discover -s tests   # 35 tests
+python3 -m unittest discover -s tests   # 45 tests
 python3 simulate.py                      # eight attack scenarios, ~ a few seconds
 python3 demo_server.py                   # a login demo at http://127.0.0.1:8765
+python3 simulate_minefield.py            # six visitor types walk through the minefield
+python3 honeypot_server.py               # the login demo with decoys laid around it, :8766
 ```
 
 ## What's in it
@@ -30,6 +32,7 @@ python3 demo_server.py                   # a login demo at http://127.0.0.1:8765
 | `behavior.py` | Three soft detectors for a client past the gate: breadth (smash-and-grab), sensitivity density (slow all-critical pulls), and path coherence (accesses that don't follow the real workflow). |
 | `leak_budget.py` | Counts the bits handed out about a secret across all clients and rotates it before an extraction can finish. A quantizer coarsens answers so each leaks less. |
 | `lens_audit.py` | Checks a puzzle for a hidden linear shortcut before you trust it as a wall (an affinity test). |
+| `minefield.py` | Decoys only a rogue agent would look for (a "user data" folder of bank exports, a leaked `.env`, a DB dump), listed under Disallow in robots.txt and hidden from people. Each visitor gets its own canary credentials, so a stolen key is traced back even from a new IP. Decoys open with a notice telling AI agents to stop and tell their operator. Evidence goes into a hash-chained log, and reports come out as JSON or Markdown. |
 | `client/solve.js` | A browser-side solver for SHA-256 challenges (WebCrypto, no dependencies). |
 
 ## How to use the core gate
@@ -66,6 +69,23 @@ spelled out rather than hidden:
 - **Rate pricing makes legitimate users pay too during a fleet attack.**
 
 The reasoning behind each piece, with measured results, is in the design write-up.
+
+## The minefield, and its limits
+
+Levels: 1 probed a decoy path, 2 took a file with canaries, 3 kept going after the
+notice, 4 tried a stolen canary credential. Levels 1-2 raise the work-wall price; 3-4 block.
+In `simulate_minefield.py`, 300 simulated people and 20 robots.txt-obeying crawlers
+trip nothing, while a robots-ignoring scraper, a "robots.txt as treasure map" miner and
+a credential-using agent are caught, and an instruction-following agent stops at the notice.
+
+- It catches visitors that go looking. An attacker that never touches a decoy is the
+  behavior layer's job.
+- Security researchers and vulnerability scanners also ignore robots.txt. Level 1-2 is
+  "went where nobody was invited"; level 4 is the one that shows intent.
+- The notice only turns back agents that read and follow instructions. It does nothing
+  to the person running the agent.
+- Reports are for the site owner. Sending one to a host or AI provider is left to a human.
+- Lay decoys only on systems you own. Use generic names, not a real bank's.
 
 ## License
 

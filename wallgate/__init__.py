@@ -16,6 +16,9 @@ The pieces:
   - lens_audit: checks a puzzle for a hidden linear lens before you trust it
     (Parts 10 and 13: XOR-SAT and 'salt' look hard to search but dissolve under
     elimination).
+  - minefield: decoys only a rogue agent would look for (robots-disallowed,
+    hidden from people), per-visitor canary credentials, a notice that tells
+    agents to turn back, and a hash-chained evidence log with reports.
 """
 from .work_wall import WorkWall, solve, leading_zero_bits
 from .pressure import RatePricer, SporePricer
@@ -25,6 +28,7 @@ from .behavior import (BreadthDetector, SensitivityDetector, PathDetector,
                        BehaviorMonitor)
 from .leak_budget import LeakBudget, Quantizer, RotatingSecret
 from .lens_audit import linearity_test, LensReport
+from .minefield import Minefield, EvidenceLog
 
 __all__ = [
     "WorkWall", "solve", "leading_zero_bits", "RatePricer", "SporePricer",
@@ -32,5 +36,5 @@ __all__ = [
     "RatchetSender", "RatchetReceiver", "transfer",
     "BreadthDetector", "SensitivityDetector", "PathDetector", "BehaviorMonitor",
     "LeakBudget", "Quantizer", "RotatingSecret",
-    "linearity_test", "LensReport",
+    "linearity_test", "LensReport", "Minefield", "EvidenceLog",
 ]
