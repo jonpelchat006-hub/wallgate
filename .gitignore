@@ -1,1 +1,5 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
 trap_log.jsonl
