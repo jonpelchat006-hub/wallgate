@@ -89,6 +89,25 @@ a credential-using agent are caught, and an instruction-following agent stops at
 - Reports are for the site owner. Sending one to a host or AI provider is left to a human.
 - Lay decoys only on systems you own. Use generic names, not a real bank's.
 
+### Canary beacons: knowing when the bait is opened
+
+Each copy of a decoy carries a URL minted for that one copy (a "verify" link, a status
+webhook, an `<img>` in the folder index), served at `/px/<token>.gif`. If the scraped file
+is later opened and that URL is fetched, the hit goes into the same hash-chained log with
+who the copy was taken by and how long ago. `/trap/beacons` (localhost only) gives hits per
+hour, so a spike shows when the haul starts being used; each report gains a beacon summary.
+Set `WALLGATE_PUBLIC_URL` so the URLs point home once the file has left your site.
+
+- It is passive. The endpoint returns a static 1x1 GIF and records what any web server
+  logs: time, IP, User-Agent, Referer. Nothing runs on the opener's machine.
+- It fires only when something fetches the URL: a person clicking the link, a viewer that
+  loads images, a link-preview bot, an agent that follows links. A file read as plain text
+  and never followed stays silent.
+- A hit never raises the opener's level or gets them tarpitted. Whoever opens a passed-along
+  file may be innocent; the hit is evidence about the original taker and where the file went.
+- Repeat hits from one address are counted, but logged once a minute per beacon, so the
+  URL can't be used to flood the evidence log.
+
 ## The shield (defensive, on your own ground)
 
 Once the minefield flags a visitor, `shield.py` makes your site a worthless, exhausting

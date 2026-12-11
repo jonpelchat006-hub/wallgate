@@ -7,15 +7,21 @@
   GET  /challenge         work-wall challenge; priced by rate + minefield level
   POST /login             checks the work, and checks every field for canaries
   GET  /api?key=...       a fake API that only exists to catch stolen keys
+  GET  /px/<token>.gif    canary beacon baked into each decoy; a hit means the
+                          scraped file was opened somewhere. Returns a 1x1 GIF.
   GET  /trap/reports      suspects as JSON (answers only to 127.0.0.1)
+  GET  /trap/beacons      beacon hits per hour, for spotting a spike (127.0.0.1 only)
   GET  /trap/report?c=IP  one visitor's report as Markdown (127.0.0.1 only)
 
-Evidence is appended to trap_log.jsonl next to this file. Run it on a machine
+Set WALLGATE_PUBLIC_URL to the address the site is reached at (for example
+https://example.org) so the beacon URLs in the decoys still point home after
+the files leave the site. Evidence is appended to trap_log.jsonl next to this file. Run it on a machine
 you own; the decoys are fake and the notice in them says so.
 """
 from __future__ import annotations
 
 import json
+import os
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,7 +33,11 @@ from wallgate.minefield import Minefield
 HERE = Path(__file__).parent
 WALL = WorkWall(ttl=120, max_bits=26)
 PRICER = RatePricer(base_bits=12, max_bits=26)
-MINES = Minefield(log_path=str(HERE / "trap_log.jsonl"))
+PUBLIC_URL = os.environ.get("WALLGATE_PUBLIC_URL", "http://127.0.0.1:8766")
+MINES = Minefield(log_path=str(HERE / "trap_log.jsonl"), beacon_base=PUBLIC_URL)
+# A transparent 1x1 GIF: the whole beacon response. No script, no cookie, no redirect.
+PIXEL = (b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01"
+         b"\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
 USERS = {"demo": "correct horse battery staple"}
 
 # The shield: everything here runs on this server only.
@@ -64,7 +74,10 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body, ctype="application/json"):
-        data = body.encode() if isinstance(body, str) else json.dumps(body, indent=1).encode()
+        if isinstance(body, bytes):
+            data = body
+        else:
+            data = body.encode() if isinstance(body, str) else json.dumps(body, indent=1).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype + ("; charset=utf-8" if "text" in ctype else ""))
         self.send_header("Content-Length", str(len(data)))
@@ -72,7 +85,10 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _meta(self) -> dict:
-        return {"ua": self.headers.get("User-Agent", "")[:200]}
+        m = {"ua": self.headers.get("User-Agent", "")[:200]}
+        if self.headers.get("Referer"):
+            m["referer"] = self.headers["Referer"][:300]
+        return m
 
     def _tarpit_poison(self, cid: str) -> None:
         """Stream endless zero-information data, a sliver at a time, slowly. Never
@@ -100,10 +116,26 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "not found"})
             if u.path == "/trap/reports":
                 return self._send(200, MINES.suspects(min_level=1))
+            if u.path == "/trap/beacons":
+                return self._send(200, MINES.beacon_activity())
             if u.path == "/trap/report":
                 c = parse_qs(u.query).get("c", [""])[0]
                 return self._send(200, MINES.report_markdown(c, site=self.headers.get("Host", "")),
                                   "text/markdown")
+        if MINES.is_beacon_path(u.path):
+            # Checked before the shield: a beacon hit is a measurement, and the
+            # opener may be someone the stolen file was passed to, not the taker.
+            tok = MINES.beacon_token(u.path)
+            if tok is None:
+                return self._send(404, {"error": "not found"})
+            owner = MINES.beacon(cid, tok, self._meta())
+            print(f"[beacon] {cid} opened bait taken by {owner}")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length", str(len(PIXEL)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return self.wfile.write(PIXEL)
         if u.path == "/robots.txt":
             return self._send(200, MINES.robots_txt(), "text/plain")
         if MINES.is_decoy(u.path):

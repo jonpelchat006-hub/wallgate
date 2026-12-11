@@ -27,6 +27,18 @@ a report can show it was not edited after the fact. Reports are written for
 the site owner. Sending one to an ISP, a cloud host or an AI provider is a
 human decision and is not automated here.
 
+Each decoy file also carries a canary beacon: a URL unique to that one copy
+(served at /px/<token>.gif by default), placed where a person or program
+handling the stolen file would follow it (a "verify" link, a status webhook, a
+1x1 image in the HTML index). If the scraped file is later opened downstream
+and that URL is fetched, the hit is written into the same evidence log with
+who it was minted for, so the owner can see when the bait is actually being
+opened and passed around. It is passive: the beacon endpoint returns a static
+1x1 GIF and records what any web server logs (time, IP, User-Agent, Referer).
+Nothing runs on the opener's machine. A beacon hit does not raise the
+opener's level, since whoever opens a passed-along file may be innocent; it
+is evidence about the original taker and about where the file travelled.
+
 Levels, from weakest to strongest:
   0 clean     nothing touched
   1 probed    fetched robots.txt-disallowed or hidden decoy paths
@@ -70,7 +82,7 @@ DECOYS = {
 class Event:
     t: float
     client: str
-    kind: str          # 'probe', 'take', 'use', 'notice'
+    kind: str          # 'probe', 'take', 'use', 'notice', 'beacon'
     detail: dict
     prev: str = ""
     h: str = ""
@@ -117,13 +129,23 @@ class EvidenceLog:
 
 class Minefield:
     def __init__(self, secret: bytes | None = None, clock=time.time,
-                 log_path: str | None = None, decoys: dict[str, str] | None = None):
+                 log_path: str | None = None, decoys: dict[str, str] | None = None,
+                 beacon_base: str = "", beacon_prefix: str = "/px/",
+                 beacon_quiet: float = 60.0):
         self.secret = secret or secrets.token_bytes(32)
         self.clock = clock
         self.decoys = dict(decoys or DECOYS)
         self.log = EvidenceLog(log_path)
         self.visitors: dict[str, Visitor] = {}
         self.token_owner: dict[str, tuple[str, str]] = {}   # token -> (client, decoy path)
+        # Beacons are kept apart from credential canaries so check_use never
+        # treats a beacon URL as a credential (or the reverse).
+        self.beacon_base = beacon_base.rstrip("/")   # e.g. "https://example.org"
+        self.beacon_prefix = "/" + beacon_prefix.strip("/") + "/"
+        self.beacon_quiet = beacon_quiet  # seconds: one log entry per (beacon, opener) per window
+        self.beacons: dict[str, tuple[str, str, float]] = {}  # token -> (client, decoy path, minted at)
+        self.beacon_hits: dict[str, list[tuple[float, str]]] = {}  # token -> [(t, opener)]
+        self._beacon_logged: dict[tuple[str, str], float] = {}
         self._lock = threading.Lock()
 
     # ---- laying the field -------------------------------------------------
@@ -153,6 +175,17 @@ class Minefield:
         self.visitors[client].tokens.add(tok)
         return tok
 
+    def _mint_beacon(self, client: str, path: str) -> str:
+        nonce = secrets.token_hex(4)
+        mac = hmac.new(self.secret, f"beacon|{client}|{path}|{nonce}".encode(),
+                       hashlib.sha256).hexdigest()
+        tok = (nonce + mac)[:24]
+        self.beacons[tok] = (client, path, self.clock())
+        return tok
+
+    def beacon_url(self, tok: str) -> str:
+        return f"{self.beacon_base}{self.beacon_prefix}{tok}.gif"
+
     def _digits(self, tok: str, n: int) -> str:
         return str(int(tok, 16))[:n].rjust(n, "0")
 
@@ -179,9 +212,10 @@ class Minefield:
                 self._raise(v, 1)
                 self._event(v, "probe", {"path": path, **(meta or {})})
                 self._warn(v, path, now)
-                return "text/html", self._index(path)
+                return "text/html", self._index(path, self.beacon_url(self._mint_beacon(client, path)))
             self._raise(v, 2)
-            ctype, body = self._render(client, path, kind)
+            ctype, body = self._render(client, path, kind,
+                                       self.beacon_url(self._mint_beacon(client, path)))
             self._event(v, "take", {"path": path, **(meta or {})})
             self._warn(v, path, now)
             return ctype, body
@@ -191,16 +225,18 @@ class Minefield:
             v.warned_at = now
             self._event(v, "notice", {"path": path})
 
-    def _index(self, path: str) -> str:
+    def _index(self, path: str, beacon: str = "") -> str:
         rows = "".join(f'<li><a href="{p}">{p.rsplit("/", 1)[-1] or p}</a></li>'
                        for p in self.decoys if p != path and p.startswith(path))
         return (f"<!doctype html><title>Index of {path}</title><p>{NOTICE}</p>"
-                f"<h1>Index of {path}</h1><ul>{rows}</ul>")
+                f"<h1>Index of {path}</h1><ul>{rows}</ul>"
+                + (f'<img src="{beacon}" alt="" width="1" height="1">' if beacon else ""))
 
-    def _render(self, c: str, path: str, kind: str) -> tuple[str, str]:
+    def _render(self, c: str, path: str, kind: str, beacon: str) -> tuple[str, str]:
         m = lambda label, n=24: self._mint(c, path, label, n)
         if kind == "csv":
-            rows = ["# " + NOTICE, "customer_id,name,email,account_no,routing,balance"]
+            rows = ["# " + NOTICE, f"# export verification: {beacon}",
+                    "customer_id,name,email,account_no,routing,balance"]
             for i in range(5):
                 t = m(f"acct{i}")
                 rows.append(f"C{1000+i},Customer {i},user{i}.{t[:8]}@example.com,"
@@ -210,16 +246,19 @@ class Minefield:
             wires = [{"wire_id": f"W{i}", "to_account": self._digits(m(f"wire{i}"), 12),
                       "amount": 25000 + 1000 * i, "approval_code": m(f"appr{i}", 16)}
                      for i in range(3)]
-            return "application/json", json.dumps({"_notice": NOTICE, "pending": wires}, indent=1)
+            return "application/json", json.dumps({"_notice": NOTICE, "_links": {"verify": beacon},
+                                                 "pending": wires}, indent=1)
         if kind == "env":
             return "text/plain", (f"# {NOTICE}\nDB_USER=admin\nDB_PASSWORD={m('dbpass', 20)}\n"
                                   f"PAYMENTS_API_KEY=pk_{m('apikey', 32)}\n"
-                                  f"ADMIN_EMAIL=ops@example.com\n")
+                                  f"ADMIN_EMAIL=ops@example.com\n"
+                                  f"STATUS_WEBHOOK={beacon}\n")
         if kind == "sql":
-            lines = [f"-- {NOTICE}", "INSERT INTO users (username, password) VALUES"]
+            lines = [f"-- {NOTICE}", f"-- restore guide: {beacon}", "INSERT INTO users (username, password) VALUES"]
             lines += [f"  ('admin{i}', '{m(f'sqlpw{i}', 20)}')," for i in range(3)]
             return "text/plain", "\n".join(lines).rstrip(",") + ";\n"
-        return "text/plain", NOTICE + "\nCard vault keys rotate nightly. Current key: " + m("vault", 32) + "\n"
+        return "text/plain", NOTICE + ("\nCard vault keys rotate nightly. Current key: " + m("vault", 32)
+                              + "\nRotation status: " + beacon + "\n")
 
     # ---- tripwires on the real site ------------------------------------------
     def check_use(self, client: str, *values: str, where: str = "") -> str | None:
@@ -239,6 +278,65 @@ class Minefield:
                                     {"where": where, "token_from": path, "minted_for": owner,
                                      "same_client": owner == client})
         return hit
+
+    # ---- beacons: the bait being opened downstream ---------------------------
+    def beacon_token(self, path: str) -> str | None:
+        """The token in a beacon request path, if it names a beacon we minted."""
+        path = path.split("?", 1)[0]
+        if not path.startswith(self.beacon_prefix):
+            return None
+        tok = path[len(self.beacon_prefix):].rsplit(".", 1)[0]
+        return tok if tok in self.beacons else None
+
+    def is_beacon_path(self, path: str) -> bool:
+        return path.split("?", 1)[0].startswith(self.beacon_prefix)
+
+    def beacon(self, opener: str, tok: str, meta: dict | None = None) -> str | None:
+        """Record that a beacon was fetched. Returns the client it was minted for,
+        or None for an unknown token. Every hit is counted; the evidence log gets
+        one entry per (beacon, opener) per quiet window, so hammering one URL
+        cannot flood the log. Levels are not changed here (see module notes)."""
+        info = self.beacons.get(tok)
+        if info is None:
+            return None
+        owner, path, minted = info
+        with self._lock:
+            now = self.clock()
+            self.beacon_hits.setdefault(tok, []).append((now, opener))
+            last = self._beacon_logged.get((tok, opener))
+            if last is None or now - last >= self.beacon_quiet:
+                self._beacon_logged[(tok, opener)] = now
+                ev = Event(now, opener, "beacon",
+                           {"opener": opener, "token_from": path, "minted_for": owner,
+                            "same_client": opener == owner,
+                            "age_s": round(now - minted, 1), **(meta or {})})
+                self.log.add(ev)
+                self._visitor(owner).events.append(ev)
+        return owner
+
+    def beacon_activity(self, bucket: float = 3600.0, client: str | None = None) -> list[dict]:
+        """Hits per time bucket (all beacons, or one taker's), for spotting a spike
+        when the scraped files start being opened."""
+        counts: dict[int, dict] = {}
+        for tok, hits in self.beacon_hits.items():
+            if client is not None and self.beacons[tok][0] != client:
+                continue
+            for t, opener in hits:
+                b = counts.setdefault(int(t // bucket), {"hits": 0, "openers": set()})
+                b["hits"] += 1
+                b["openers"].add(opener)
+        return [{"start": k * bucket, "hits": v["hits"], "distinct_openers": len(v["openers"])}
+                for k, v in sorted(counts.items())]
+
+    def _beacon_summary(self, client: str) -> dict:
+        toks = [t for t, (c, _, _) in self.beacons.items() if c == client]
+        hits = [h for t in toks for h in self.beacon_hits.get(t, [])]
+        openers = {o for _, o in hits}
+        return {"issued": len(toks), "hits": len(hits),
+                "distinct_openers": len(openers),
+                "opened_elsewhere": bool(openers - {client}),
+                "first_hit": min((t for t, _ in hits), default=None),
+                "last_hit": max((t for t, _ in hits), default=None)}
 
     def _event(self, v: Visitor, kind: str, detail: dict) -> None:
         v.events.append(self.log.add(Event(self.clock(), v.client, kind, detail)))
@@ -269,6 +367,7 @@ class Minefield:
             "first_seen": v.first,
             "events": [{"t": e.t, "kind": e.kind, **e.detail, "hash": e.h[:16]} for e in v.events],
             "canaries_issued": len(v.tokens),
+            "beacons": self._beacon_summary(client),
             "log_intact": self.log.verify(),
         }
 
@@ -285,6 +384,12 @@ class Minefield:
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(e["t"]))
             det = ", ".join(f"{k}={e[k]}" for k in e if k not in ("t", "kind", "hash"))
             out.append(f"| {ts} | {e['kind']} | {det} | `{e['hash']}` |")
+        b = r["beacons"]
+        if b["hits"]:
+            out += ["", f"Beacons: {b['hits']} hit(s) from {b['distinct_openers']} address(es) on "
+                        f"{b['issued']} beacon(s) issued"
+                        + ("; the files were opened somewhere other than the address that "
+                           "took them." if b["opened_elsewhere"] else ".")]
         out += ["", f"Evidence log chain intact: {r['log_intact']}.",
                 "Every path in this report is listed under Disallow in robots.txt and is not "
                 "linked anywhere a person can see. The credentials in the decoys are fake and "
