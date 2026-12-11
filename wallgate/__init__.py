@@ -29,6 +29,7 @@ from .behavior import (BreadthDetector, SensitivityDetector, PathDetector,
 from .leak_budget import LeakBudget, Quantizer, RotatingSecret
 from .lens_audit import linearity_test, LensReport
 from .minefield import Minefield, EvidenceLog
+from .shield import Tarpit, PoisonFeed, EpochRebase
 
 __all__ = [
     "WorkWall", "solve", "leading_zero_bits", "RatePricer", "SporePricer",
@@ -36,5 +37,5 @@ __all__ = [
     "RatchetSender", "RatchetReceiver", "transfer",
     "BreadthDetector", "SensitivityDetector", "PathDetector", "BehaviorMonitor",
     "LeakBudget", "Quantizer", "RotatingSecret",
-    "linearity_test", "LensReport", "Minefield", "EvidenceLog",
+    "linearity_test", "LensReport", "Minefield", "EvidenceLog", "Tarpit", "PoisonFeed", "EpochRebase",
 ]

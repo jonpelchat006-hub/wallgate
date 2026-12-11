@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from wallgate import WorkWall, RatePricer
+from wallgate import WorkWall, RatePricer, Tarpit, PoisonFeed, EpochRebase
 from wallgate.minefield import Minefield
 
 HERE = Path(__file__).parent
@@ -29,6 +29,18 @@ WALL = WorkWall(ttl=120, max_bits=26)
 PRICER = RatePricer(base_bits=12, max_bits=26)
 MINES = Minefield(log_path=str(HERE / "trap_log.jsonl"))
 USERS = {"demo": "correct horse battery staple"}
+
+# The shield: everything here runs on this server only.
+EPOCH = EpochRebase(period=3600.0)        # the baseline moves once an hour
+POISON = PoisonFeed()
+EPOCH.subscribe(POISON.rebase)            # each rebase re-salts the fake data
+EPOCH.subscribe(lambda s: setattr(MINES, "secret", s))  # and the canary tokens
+TARPIT = Tarpit(chunk=1, base_delay=2.0)  # 1 byte, 2 s and climbing, per flagged client
+
+
+def _shielded(cid: str) -> bool:
+    """A caught visitor (level 3+) is tarpitted + poisoned instead of cleanly blocked."""
+    return MINES.level(cid) >= 3
 
 PAGE = """<!doctype html><meta charset=utf-8><title>wallgate honeypot demo</title>
 <body style="font:16px system-ui;max-width:36em;margin:3em auto">
@@ -62,8 +74,26 @@ class H(BaseHTTPRequestHandler):
     def _meta(self) -> dict:
         return {"ua": self.headers.get("User-Agent", "")[:200]}
 
+    def _tarpit_poison(self, cid: str) -> None:
+        """Stream endless zero-information data, a sliver at a time, slowly. Never
+        finishes. Ties up only this one connection on our side."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        pages = POISON.infinite_scroll(self.path, n=50)
+        try:
+            for page in pages:
+                blob = json.dumps(page).encode()
+                for piece in TARPIT.drip(blob, max_rounds=len(blob)):
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass  # the agent gave up; good
+
     def do_GET(self):
         cid = self.client_address[0]
+        EPOCH.maybe_rebase()
         u = urlparse(self.path)
         if u.path.startswith("/trap/"):
             if cid != "127.0.0.1":
@@ -80,8 +110,9 @@ class H(BaseHTTPRequestHandler):
             ctype, body = MINES.serve(cid, u.path, self._meta())
             print(f"[trap] {cid} level={MINES.level(cid)} {u.path}")
             return self._send(200, body, ctype)
-        if MINES.blocked(cid):
-            return self._send(403, {"error": "blocked"})
+        if _shielded(cid):
+            print(f"[shield] {cid} tarpit+poison")
+            return self._tarpit_poison(cid)
         if u.path == "/":
             js = (HERE / "client" / "solve.js").read_text()
             return self._send(200, PAGE % (MINES.hidden_links(), js), "text/html")
@@ -108,8 +139,8 @@ class H(BaseHTTPRequestHandler):
         if MINES.check_use(cid, user, pw, where="/login"):
             print(f"[trap] {cid} USED a canary credential at /login")
             return self._send(401, {"ok": False})
-        if MINES.blocked(cid):
-            return self._send(403, {"error": "blocked"})
+        if _shielded(cid):
+            return self._tarpit_poison(cid)
         v = WALL.verify(req.get("challenge") or {}, cid, req.get("counter", -1))
         if not v.ok:
             return self._send(403, {"error": f"work wall: {v.reason}"})
